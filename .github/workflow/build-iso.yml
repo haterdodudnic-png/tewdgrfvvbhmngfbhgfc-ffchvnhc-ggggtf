@@ -1,1 +1,86 @@
+name: HomuraOS Linux ISO
+# Suba para a raiz do repositório o zip do fonte (ex.: homuraos-linux-fonte-sem-github.zip).
+# Este workflow descompacta o zip sozinho, compila a SweetBliss UI para Linux e gera a ISO.
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+  release: { types: [published] }
+jobs:
+  iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
 
+      - name: Descompactar o fonte (zip do repositório)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP=""
+          for z in $(find . -maxdepth 2 -name '*.zip' -not -path './.git/*'); do
+            unzip -Z1 "$z" > "$RUNNER_TEMP/zlist.txt" 2>/dev/null || continue
+            if grep -q 'linux-port/build.sh' "$RUNNER_TEMP/zlist.txt"; then ZIP="$z"; break; fi
+          done
+          if [ -z "$ZIP" ]; then
+            if [ -f linux-port/build.sh ]; then
+              echo "Nenhum zip: usando o fonte já extraído na raiz."; echo "ROOT=$PWD" >> "$GITHUB_ENV"; exit 0
+            fi
+            echo "::error::Nenhum .zip com linux-port/build.sh encontrado na raiz do repositório."; ls -la; exit 1
+          fi
+          echo "Usando $ZIP"
+          mkdir -p "$RUNNER_TEMP/src"
+          unzip -q -o "$ZIP" -d "$RUNNER_TEMP/src"
+          B=$(find "$RUNNER_TEMP/src" -path '*/linux-port/build.sh' -print -quit)
+          ROOT=$(dirname "$(dirname "$B")")
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "Fonte extraído em $ROOT"; ls "$ROOT"
+
+      - name: Dependências
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libx11-dev libxtst-dev gdb debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin mtools
+
+      - name: Compilar SweetBliss UI para Linux
+        working-directory: ${{ env.ROOT }}
+        shell: bash
+        run: |
+          chmod +x linux-port/*.sh
+          ./linux-port/build.sh 2>&1 | tee build.log
+          if grep -E "LIB FAIL|APP FAIL|PLUGIN FAIL" build.log; then exit 1; fi
+
+      - name: Teste de fumaça (compositor + terminal, sem tela)
+        continue-on-error: true
+        working-directory: ${{ env.ROOT }}
+        run: |
+          B=$PWD/build-linux/bin
+          export HOMURA_FB_FILE=/tmp/fb.raw HOMURA_FB_SIZE=1280x720 HOME=$RUNNER_TEMP LD_LIBRARY_PATH=$PWD/build-linux/plugins
+          sudo mkdir -p /usr/share/fonts/truetype && sudo cp -rn base/usr/share/. /usr/share/
+          ($B/compositor sleep 8 &) ; sleep 1
+          HOMURA_DISPLAY=compositor timeout 5 $B/terminal || true
+          test -s /tmp/fb.raw
+
+      - name: Gerar ISO (Ubuntu 24.04 + kernel Linux + SweetBliss + Firefox)
+        working-directory: ${{ env.ROOT }}
+        shell: bash
+        run: set -o pipefail; sudo ./linux-port/mkiso.sh 2>&1 | tee mkiso.log
+
+      - name: Salvar logs (mesmo se falhar)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: |
+            ${{ env.ROOT }}/build.log
+            ${{ env.ROOT }}/mkiso.log
+            ${{ env.ROOT }}/build-linux/obj/*.err
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homuraos-linux-iso
+          path: ${{ env.ROOT }}/homuraos-linux.iso
+
+      - name: Anexar à release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with: { files: "${{ env.ROOT }}/homuraos-linux.iso" }
